@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+
+# data, models and outputs
+data/
+prepared/
+runs/
+hits/
+*.parquet
+*.pt
+*.onnx
+*.wav
+*.flac
+*.zip
+*.tar.gz

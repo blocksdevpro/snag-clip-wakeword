@@ -1,0 +1,15 @@
+# training (install torch with CUDA from pytorch.org first)
+torch>=2.3
+numpy
+scipy
+pandas
+pyarrow
+soundfile
+tqdm
+matplotlib
+onnx
+onnxruntime
+# live demo
+sounddevice
+# optional: decode m4a/aac/wma in prepare.py
+librosa

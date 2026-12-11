@@ -18,7 +18,7 @@ from tqdm import tqdm
 
 from kws.augment import augment, spec_augment
 from kws.config import Config
-from kws.data import TrainStream
+from kws.data import GPUTrainStream, TrainStream
 from kws.evaluate import ClipEval
 from kws.loss import kws_loss
 from kws.model import WakeNet, count_params
@@ -32,16 +32,20 @@ def lr_at(step, cfg):
 
 
 @torch.no_grad()
-def ema_update(ema, model, decay):
-    for e, p in zip(ema.parameters(), model.parameters()):
-        e.lerp_(p, 1 - decay)
-    for e, b in zip(ema.buffers(), model.buffers()):
+def ema_update(ema_params, model_params, ema_buffers, model_buffers, decay):
+    torch._foreach_lerp_(ema_params, model_params, 1.0 - decay)
+    for e, b in zip(ema_buffers, model_buffers):
         e.copy_(b)
 
 
 def run_eval(ema, val, device):
-    scores = {"clean": val.score(ema, device), "snr5": val.score(ema, device, snr=5.0)}
-    return val.summarize(scores, fa_per_hour=1.0)
+    prev_bench = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.benchmark = False
+    try:
+        scores = {"clean": val.score(ema, device), "snr5": val.score(ema, device, snr=5.0)}
+        return val.summarize(scores, fa_per_hour=1.0)
+    finally:
+        torch.backends.cudnn.benchmark = prev_bench
 
 
 def main():
@@ -60,6 +64,11 @@ def main():
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cuda = device.type == "cuda"
+    if use_cuda:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
     cfg = Config()
     resume = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if resume:
@@ -69,20 +78,6 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(cfg.to_dict(), indent=2))
 
-    ds = TrainStream(cfg, args.data, args.noise, args.rir, args.background, args.mined)
-    print(f"batch mix: {ds.counts}   positives: {len(ds.pos_idx)}  negatives: {len(ds.neg_idx)}")
-    print(f"noise bank: {ds.noise.seconds / 3600:.1f} h" if ds.noise else "noise bank: none (synthetic noise only)")
-    print(f"rir bank: {len(ds.rir)} RIRs" if ds.rir else "rir bank: none (synthetic rooms only)")
-    for p, b in zip(args.background, ds.background):
-        print(f"background {p}: {b.seconds / 3600:.1f} h")
-    for p, b in zip(args.mined, ds.mined):
-        print(f"mined {p}: {len(b)} clips")
-    if not ds.background:
-        print("NOTE: no --background audio. Expect many false alarms on real-world audio until you add some.")
-
-    dl = DataLoader(ds, batch_size=None, num_workers=args.workers, pin_memory=True,
-                    persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers > 0 else None)
-
     model = WakeNet.from_config(cfg).to(device)
     if args.init:
         ck = torch.load(args.init, map_location="cpu", weights_only=False)
@@ -91,8 +86,11 @@ def main():
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     decay_params = [p for n, p in model.named_parameters() if p.ndim > 1]
     other_params = [p for n, p in model.named_parameters() if p.ndim <= 1]
-    opt = torch.optim.AdamW([{"params": decay_params, "weight_decay": cfg.weight_decay},
-                             {"params": other_params, "weight_decay": 0.0}], lr=cfg.lr)
+    opt = torch.optim.AdamW(
+        [{"params": decay_params, "weight_decay": cfg.weight_decay}, {"params": other_params, "weight_decay": 0.0}],
+        lr=cfg.lr,
+        fused=use_cuda,
+    )
     step, best = 0, -1.0
     if resume:
         model.load_state_dict(resume["raw"])
@@ -101,6 +99,31 @@ def main():
         step, best = resume["step"], resume.get("best", -1.0)
         print(f"resumed at step {step}")
     print(f"model: {count_params(model) / 1e6:.2f} M params ({count_params(model) * 4 / 1e6:.1f} MB fp32)")
+
+    if use_cuda:
+        ds = GPUTrainStream(
+            cfg, args.data, args.noise, args.rir, args.background, args.mined,
+            device=device, workers=args.workers, seed=step + 5678,
+        )
+        dl = None
+    else:
+        ds = TrainStream(cfg, args.data, args.noise, args.rir, args.background, args.mined)
+        dl = DataLoader(
+            ds, batch_size=None, num_workers=args.workers, pin_memory=False,
+            persistent_workers=args.workers > 0, prefetch_factor=4 if args.workers > 0 else None,
+        )
+
+    print(f"batch mix: {ds.counts}   positives: {len(ds.pos_idx)}  negatives: {len(ds.neg_idx)}")
+    print(f"noise bank: {ds.noise.seconds / 3600:.1f} h" if ds.noise else "noise bank: none (synthetic noise only)")
+    print(f"rir bank: {len(ds.rir)} RIRs" if ds.rir else "rir bank: none (synthetic rooms only)")
+    for p, b in zip(args.background, ds.background):
+        print(f"background {p}: {b.seconds / 3600:.1f} h")
+    for p, b in zip(args.mined, ds.mined):
+        print(f"mined {p}: {len(b)} clips")
+    if use_cuda:
+        print("banks: " + ", ".join(f"{k}={v}" for k, v in ds.bank_locations.items()))
+    if not ds.background:
+        print("NOTE: no --background audio. Expect many false alarms on real-world audio until you add some.")
 
     val = ClipEval(args.data, "val", args.noise, max_pos=args.val_max, max_neg=args.val_max)
     has_val = val.n_pos > 0 and val.n_neg > 0
@@ -115,55 +138,69 @@ def main():
         torch.save({"model": ema.state_dict(), "raw": model.state_dict(), "opt": opt.state_dict(),
                     "cfg": cfg.to_dict(), "step": step, "best": best, "metrics": metrics}, out / name)
 
+    ema_params, model_params = list(ema.parameters()), list(model.parameters())
+    ema_buffers, model_buffers = list(ema.buffers()), list(model.buffers())
+
     acc = {}
     model.train()
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
     bar = tqdm(total=cfg.steps, initial=step, desc="train", unit="step", dynamic_ncols=True, smoothing=0.05)
-    for batch in dl:
-        if step >= cfg.steps:
-            break
-        batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.no_grad():
-            feats = spec_augment(model.featurize(augment(batch, cfg, gen)), cfg, gen)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            logits, _ = model(feats)
-        loss, parts = kws_loss(logits.float(), batch["target"], cfg)
+    try:
+        batch_iter = iter(dl) if dl is not None else None
+        while step < cfg.steps:
+            if use_cuda:
+                batch = ds.next_batch(gen)
+            else:
+                batch = next(batch_iter)
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            with torch.no_grad():
+                feats = spec_augment(model.featurize(augment(batch, cfg, gen, inplace=use_cuda)), cfg, gen)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_cuda):
+                logits, _ = model(feats)
+            loss, parts = kws_loss(logits.float(), batch["target"], cfg)
 
-        for g in opt.param_groups:
-            g["lr"] = lr_at(step, cfg)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        opt.step()
-        ema_update(ema, model, cfg.ema if step > cfg.warmup else 0.9)
-        step += 1
-        bar.update()
-        for k, v in parts.items():
-            acc[k] = acc.get(k, 0.0) + v
+            lr = lr_at(step, cfg)
+            for g in opt.param_groups:
+                g["lr"] = lr
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            opt.step()
+            ema_update(ema_params, model_params, ema_buffers, model_buffers, cfg.ema if step > cfg.warmup else 0.9)
+            step += 1
+            bar.update()
+            for k, v in parts.items():
+                acc[k] = acc.get(k, 0.0) + v
 
-        if step % 100 == 0:
-            msg = {k: round(float(v) / 100, 4) for k, v in acc.items()}
-            bar.set_postfix(pos=f"{msg['pos']:.3f}", negmax=f"{msg['negmax']:.3f}", frame=f"{msg['frame']:.4f}")
-            log.write(json.dumps({"step": step, **msg}) + "\n")
-            log.flush()
-            acc = {}
+            if step % 100 == 0:
+                msg = {k: round(float(v) / 100, 4) for k, v in acc.items()}
+                bar.set_postfix(pos=f"{msg['pos']:.3f}", negmax=f"{msg['negmax']:.3f}", frame=f"{msg['frame']:.4f}")
+                log.write(json.dumps({"step": step, **msg}) + "\n")
+                log.flush()
+                acc = {}
 
-        if step % cfg.eval_every == 0 or step == cfg.steps:
-            metrics = None
-            if has_val:
-                bar.set_description("evaluating")
-                metrics = run_eval(ema, val, device)
-                bar.write(f"step {step}  val " + "  ".join(
-                    f"{c}: recall {m['recall_at_target']:.3f} @thr {m['thr_at_target']:.3f} (recall@0.5 {m['recall@0.5']:.3f},"
-                    f" neg fire@0.5 {m['neg_fire@0.5']:.4f})" for c, m in metrics.items() if c != "score"))
-                log.write(json.dumps({"step": step, "val": metrics}) + "\n")
-                if metrics["score"] >= best:
-                    best = metrics["score"]
-                    save("best.pt", metrics)
-                    bar.write(f"  new best {best:.4f} -> {out / 'best.pt'}")
-                model.train()
-                bar.set_description("train")
-            save("last.pt", metrics)
-    bar.close()
+            if step % cfg.eval_every == 0 or step == cfg.steps:
+                metrics = None
+                if has_val:
+                    bar.set_description("evaluating")
+                    metrics = run_eval(ema, val, device)
+                    bar.write(f"step {step}  val " + "  ".join(
+                        f"{c}: recall {m['recall_at_target']:.3f} @thr {m['thr_at_target']:.3f} (recall@0.5 {m['recall@0.5']:.3f},"
+                        f" neg fire@0.5 {m['neg_fire@0.5']:.4f})" for c, m in metrics.items() if c != "score"))
+                    log.write(json.dumps({"step": step, "val": metrics}) + "\n")
+                    if metrics["score"] >= best:
+                        best = metrics["score"]
+                        save("best.pt", metrics)
+                        bar.write(f"  new best {best:.4f} -> {out / 'best.pt'}")
+                    model.train()
+                    bar.set_description("train")
+                save("last.pt", metrics)
+    finally:
+        bar.close()
+        log.close()
+        if hasattr(ds, "close"):
+            ds.close()
     if not has_val:
         save("best.pt")
     print(f"done. best val score {best:.4f}. checkpoints in {out}")

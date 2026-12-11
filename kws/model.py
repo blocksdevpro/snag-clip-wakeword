@@ -46,14 +46,24 @@ class LogMel(nn.Module):
         window = 0.5 - 0.5 * np.cos(2 * np.pi * n / WIN)
         ang = 2 * np.pi * np.arange(NFFT // 2 + 1)[:, None] * n[None, :] / NFFT
         basis = np.concatenate([np.cos(ang) * window, -np.sin(ang) * window])[:, None, :]
+        fb = mel_filterbank(n_mels)
         self.register_buffer("basis", torch.tensor(basis, dtype=torch.float32), persistent=False)
-        self.register_buffer("fb", torch.tensor(mel_filterbank(n_mels)), persistent=False)
+        self.register_buffer("fb", torch.tensor(fb), persistent=False)
+        self.register_buffer("window", torch.tensor(window, dtype=torch.float32), persistent=False)
+        self.register_buffer("fb_t", torch.tensor(fb.T.copy()), persistent=False)
         self.nbins = NFFT // 2 + 1
 
     def forward(self, wav):  # (B, S) -> (B, n_mels, (S - WIN) // HOP + 1)
         spec = F.conv1d(wav.unsqueeze(1), self.basis, stride=HOP)
         power = spec[:, : self.nbins] ** 2 + spec[:, self.nbins :] ** 2
         return torch.log(torch.matmul(self.fb, power) + 1e-6)
+
+    def forward_fast(self, wav):
+        """rfft path equivalent to forward(), faster on CUDA for offline batches."""
+        frames = wav.unfold(1, WIN, HOP) * self.window
+        spec = torch.fft.rfft(frames, n=NFFT)
+        power = spec.real.square() + spec.imag.square()
+        return torch.matmul(power, self.fb_t).add_(1e-6).log_().transpose(1, 2)
 
 
 class CausalConv(nn.Module):
@@ -83,10 +93,16 @@ class Block(nn.Module):
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x, cache=None):
+        offline = cache is None
         y, cache = self.dw(x, cache)
         y = F.silu(self.bn1(y))
-        y = self.drop(F.silu(self.pw1(y)))
-        return x + self.bn2(self.pw2(y)), cache
+        if offline and x.is_cuda and not torch.onnx.is_in_onnx_export():
+            yt = y.transpose(1, 2)
+            yt = self.drop(F.silu(F.linear(yt, self.pw1.weight.squeeze(-1), self.pw1.bias)))
+            y = F.linear(yt, self.pw2.weight.squeeze(-1)).transpose(1, 2)
+        else:
+            y = self.pw2(self.drop(F.silu(self.pw1(y))))
+        return x + self.bn2(y), cache
 
 
 class WakeNet(nn.Module):
@@ -107,7 +123,10 @@ class WakeNet(nn.Module):
     def featurize(self, wav):
         """Offline features for a whole clip, padded exactly like a stream that started in silence."""
         with torch.autocast(device_type=wav.device.type, enabled=False):
-            return self.frontend(F.pad(wav.float(), (AUDIO_CTX, 0)))
+            padded = F.pad(wav.float(), (AUDIO_CTX, 0))
+            if wav.is_cuda and not torch.onnx.is_in_onnx_export():
+                return self.frontend.forward_fast(padded)
+            return self.frontend(padded)
 
     def forward(self, feats, caches=None):
         """(B, n_mels, T) log-mel -> (B, T // 2) logits, plus updated caches."""
